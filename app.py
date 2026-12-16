@@ -189,6 +189,9 @@ matches["Indirizzo"] = matches.get("Palestra_indirizzo", matches.get("palestra1_
 
 matches = matches.sort_values("Data partita", na_position="last")
 
+# Define the team list before building the player rosters.
+teams = sorted(set(matches["Casa"].dropna()) | set(matches["Ospite"].dropna()))
+
 def set_points_text(row):
     """Return per-set points as Casa-Ospite, using only populated set scores."""
     parts = []

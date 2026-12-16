@@ -1,5 +1,6 @@
 
 import requests
+import json
 import pandas as pd
 import streamlit as st
 from datetime import date, datetime
@@ -185,7 +186,51 @@ matches["Risultato disponibile"] = matches["Set casa"].notna() & matches["Set os
 matches["Giornata"] = matches.get("giornata", pd.Series("—", index=matches.index)).fillna("—")
 matches["Palestra"] = matches.get("Palestra", matches.get("palestra1_name", pd.Series("—", index=matches.index))).fillna("—")
 matches["Indirizzo"] = matches.get("Palestra_indirizzo", matches.get("palestra1_indirizzo", pd.Series("", index=matches.index))).fillna("")
+
 matches = matches.sort_values("Data partita", na_position="last")
+
+def set_points_text(row):
+    """Return per-set points as Casa-Ospite, using only populated set scores."""
+    parts = []
+    for n in range(1, 6):
+        home = row.get(f"ris_punti{n}set_casa")
+        away = row.get(f"ris_punti{n}set_ospite")
+        if pd.notna(home) and pd.notna(away):
+            parts.append(f"{int(home)}-{int(away)}")
+    return ", ".join(parts)
+
+matches["Punteggio set"] = matches.apply(set_points_text, axis=1)
+
+def parse_roster(value):
+    """Decode the roster JSON string without exposing medical/absence fields."""
+    if value is None or (isinstance(value, float) and pd.isna(value)) or value == "":
+        return []
+    try:
+        roster = json.loads(value) if isinstance(value, str) else value
+        return roster if isinstance(roster, list) else []
+    except (TypeError, ValueError):
+        return []
+
+# Build each team roster as the union of players present in any available match sheet.
+# The source's assenti_distinta_* field is a match-sheet roster, despite its name.
+team_players = {team: {} for team in teams}
+for _, match in matches.iterrows():
+    for side, team_col in [("casa", "Casa"), ("ospite", "Ospite")]:
+        team = match.get(team_col)
+        field = f"assenti_distinta_{side}"
+        for player in parse_roster(match.get(field)):
+            first = str(player.get("name") or "").strip()
+            last = str(player.get("cognome") or "").strip()
+            full_name = " ".join(x for x in [first, last] if x)
+            if not full_name or not team:
+                continue
+            player_id = player.get("user_id")
+            key = str(player_id) if player_id not in (None, "") else full_name.casefold()
+            team_players.setdefault(team, {})[key] = {
+                "Giocatore": full_name,
+                "Numero": str(player.get("numero_maglia") or "").strip(),
+                "Ruolo": str(player.get("ruolo") or "").strip().title(),
+            }
 
 # Scores from the two endpoints may be temporarily inconsistent.
 # The standings endpoint remains the authoritative source for ranking.
@@ -223,16 +268,6 @@ played = int(matches["Risultato disponibile"].sum())
 total = len(matches)
 teams = sorted(set(matches["Casa"].dropna()) | set(matches["Ospite"].dropna()))
 rounds = matches["Giornata"].nunique()
-
-# ------------------------------------------------------------
-# Overview
-# ------------------------------------------------------------
-st.subheader("Panoramica")
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Squadre", len(teams))
-m2.metric("Partite in calendario", total)
-m3.metric("Risultati pubblicati", played)
-m4.metric("Giornate", rounds)
 
 tab1, tab2, tab3, tab4 = st.tabs(["🏆 Classifica", "📅 Calendario", "📊 Statistiche", "🏐 Squadre"])
 
@@ -283,9 +318,11 @@ with tab2:
         when = row["Data partita"].strftime("%d/%m/%Y · %H:%M") if pd.notna(row["Data partita"]) else "Data da definire"
         if row["Risultato disponibile"]:
             score = f'{int(row["Set casa"])} – {int(row["Set ospite"])}'
+            set_detail = row["Punteggio set"]
             status = "Risultato"
         else:
             score = "vs"
+            set_detail = ""
             status = "Da disputare / risultato non pubblicato"
         venue = str(row["Palestra"])
         address = str(row["Indirizzo"]).strip()
@@ -301,6 +338,7 @@ with tab2:
                 <strong>{row['Casa']} &nbsp; {score} &nbsp; {row['Ospite']}</strong>
                 <span class="muted">{status}</span>
               </div>
+              <div class="muted">{'Set: ' + set_detail if set_detail else ''}</div>
               <div class="muted">📍 {venue}{' · ' + address if address else ''}</div>
             </div>
             """,
@@ -324,6 +362,23 @@ with tab3:
             chart_data = standings[chart_cols].dropna().set_index("Squadra")
             st.markdown("**Punti in classifica**")
             st.bar_chart(chart_data)
+    st.markdown("**Confronti diretti — righe = squadra ospite, colonne = squadra di casa**")
+    # N x N matrix. Each cell reports the set result for the match where the
+    # column team hosted the row team; point scores are listed set by set.
+    matrix = pd.DataFrame("—", index=teams, columns=teams, dtype=object)
+    for _, match in matches[matches["Risultato disponibile"]].iterrows():
+        home, away = match["Casa"], match["Ospite"]
+        if home not in matrix.columns or away not in matrix.index or home == away:
+            continue
+        sets_result = f'{int(match["Set casa"])}-{int(match["Set ospite"])}'
+        points = match["Punteggio set"]
+        cell = f"{sets_result}\n{points}" if points else sets_result
+        existing = matrix.loc[away, home]
+        matrix.loc[away, home] = cell if existing == "—" else f"{existing}\n---\n{cell}"
+    matrix.index.name = "Ospite ↓ / Casa →"
+    st.dataframe(matrix, use_container_width=True, height=min(720, 90 + 48 * len(teams)))
+    st.caption("Ogni cella mostra prima il risultato in set e sotto i punti dei singoli set, nell'ordine casa-ospite. La diagonale è vuota.")
+
     # Match score-derived team stats are useful even when the standings endpoint is unavailable.
     played_matches = matches[matches["Risultato disponibile"]].copy()
     if not played_matches.empty:
@@ -354,6 +409,15 @@ with tab3:
 with tab4:
     st.subheader("Scheda squadra")
     selected_team = st.selectbox("Seleziona una squadra", teams, key="team_profile")
+    st.markdown("**Giocatori rilevati dalle distinte delle partite**")
+    roster_rows = list(team_players.get(selected_team, {}).values())
+    if roster_rows:
+        roster_df = pd.DataFrame(roster_rows)
+        roster_df = roster_df.sort_values(["Numero", "Giocatore"], na_position="last")
+        st.dataframe(roster_df, use_container_width=True, hide_index=True)
+        st.caption("Elenco aggregato dalle distinte disponibili: può essere incompleto se una squadra non ha ancora caricato le distinte in tutte le partite.")
+    else:
+        st.info("Nessuna distinta con elenco giocatori disponibile per questa squadra.")
     team_matches = matches[(matches["Casa"] == selected_team) | (matches["Ospite"] == selected_team)].copy()
     wins = losses = 0
     for _, r in team_matches[team_matches["Risultato disponibile"]].iterrows():
@@ -367,13 +431,14 @@ with tab4:
     b.metric("Vittorie (risultati disponibili)", wins)
     c.metric("Sconfitte (risultati disponibili)", losses)
     st.markdown("**Partite della squadra**")
-    profile_view = team_matches[["Giornata", "Data partita", "Casa", "Set casa", "Set ospite", "Ospite", "Palestra"]].copy()
+    profile_view = team_matches[["Giornata", "Data partita", "Casa", "Set casa", "Set ospite", "Punteggio set", "Ospite", "Palestra"]].copy()
     profile_view["Data partita"] = profile_view["Data partita"].dt.strftime("%d/%m/%Y %H:%M")
     st.dataframe(profile_view, use_container_width=True, hide_index=True)
 
 st.divider()
 st.caption(
-    "Fonte: API pubbliche del portale IVL/USACLI. I campi non valorizzati dal portale "
-    "restano vuoti. Le partite senza punteggio sono indicate come prive di risultato pubblicato: "
+    "Fonte: API del portale IVL/USACLI. I giocatori sono aggregati dalle distinte presenti "
+    "nelle partite e vengono mostrati solo nome, numero e ruolo; i dati personali non necessari "
+    "non vengono esposti. I campi non valorizzati dal portale restano vuoti. Le partite senza punteggio sono indicate come prive di risultato pubblicato: "
     "non si presume automaticamente che siano future."
 )
